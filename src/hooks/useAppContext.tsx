@@ -112,8 +112,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const addRestaurant = useCallback(async (r: Partial<Restaurant>) => {
     const added = await api.addRestaurant(r);
-    await refreshRestaurants();
-    await refreshCuisineTags();
+    // The insert hands back the saved row, so the new restaurant can be shown
+    // straight away. Waiting on a reload of every restaurant and then every
+    // cuisine tag — one after the other — held the Add button on "Saving..."
+    // for several seconds; those now catch up in the background.
+    setRestaurants((prev) => {
+      const next = [added, ...prev.filter((x) => x.id !== added.id)];
+      setCached('restaurants', next);
+      setCities(citiesFrom(next));
+      return next;
+    });
+    setCuisineTags((prev) => Array.from(new Set([...prev, ...(added.cuisine_tags ?? [])])).sort());
+    Promise.all([refreshRestaurants(), refreshCuisineTags()]).catch(() => {});
     showToast('Restaurant added!');
     return added;
   }, [refreshRestaurants, refreshCuisineTags, showToast]);
@@ -197,11 +207,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       setImportProgress({ total: added, done: added, restaurantName, status: 'done' });
       showToast(`${added} dish${added !== 1 ? 'es' : ''} added!`);
-      await sendNotification(
+      // Not awaited: a slow native notification call kept "Import complete!"
+      // on screen until it returned.
+      setTimeout(() => setImportProgress(null), 3000);
+      sendNotification(
         'Import complete!',
         `${added} dish${added !== 1 ? 'es' : ''} added to ${restaurantName}`,
       );
-      setTimeout(() => setImportProgress(null), 3000);
     })();
   }, [showToast]);
 

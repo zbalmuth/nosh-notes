@@ -203,7 +203,10 @@ export function AddDishPage() {
       const known = [...new Set([...existingDishes.map((d) => d.name), ...(savedMenu?.items ?? []).map((i) => i.name)])];
 
       const readPhoto = async (dataUrl: string) => {
-        const result = await analyzeDishImage(await compressImage(dataUrl, 800, 0.70), known);
+        // 2048 on the long side: at 800 a phone screenshot of an order came out
+        // ~370 px wide, too small to read the grey option lines under each
+        // dish ("Crispy Tofu", "No Spicy"), so proteins were dropped.
+        const result = await analyzeDishImage(await compressImage(dataUrl, 2048, 0.8), known);
         return result.dishes ?? [];
       };
 
@@ -243,7 +246,9 @@ export function AddDishPage() {
           group: normalizeDishType(saved?.dish_type ?? d.dish_type),
           action: 'ignore' as const,
           rating: saved?.rating ?? 7,
-          notes: '',
+          // Options read off the order (spice level, "no onions"). Not on a
+          // repeat of a saved dish: saving an update replaces its notes.
+          notes: saved ? '' : (d.notes ?? ''),
           duplicate: saved?.name,
           existing: existingOf(saved),
         });

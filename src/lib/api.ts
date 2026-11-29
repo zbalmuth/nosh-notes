@@ -18,6 +18,15 @@ export async function getSession() {
   return supabase.auth.getSession();
 }
 
+// The signed-in user's id, read from the session the client already holds.
+// supabase.auth.getUser() asks the auth server every time — a full round trip
+// before every insert, which was most of the wait on "Add Restaurant" and on
+// saving scanned dishes. RLS still checks the token server-side.
+async function currentUserId(): Promise<string | undefined> {
+  const { data: { session } } = await supabase.auth.getSession();
+  return session?.user.id;
+}
+
 // ─── Lists ──────────────────────────────────────────────────────────────────
 export async function getLists(): Promise<RestaurantList[]> {
   const { data, error } = await supabase
@@ -29,10 +38,10 @@ export async function getLists(): Promise<RestaurantList[]> {
 }
 
 export async function createList(name: string): Promise<RestaurantList> {
-  const { data: { user } } = await supabase.auth.getUser();
+  const userId = await currentUserId();
   const { data, error } = await supabase
     .from('lists')
-    .insert({ name, user_id: user?.id })
+    .insert({ name, user_id: userId })
     .select()
     .single();
   if (error) throw error;
@@ -65,10 +74,10 @@ export async function getRestaurant(id: string): Promise<Restaurant> {
 }
 
 export async function addRestaurant(restaurant: Partial<Restaurant>): Promise<Restaurant> {
-  const { data: { user } } = await supabase.auth.getUser();
+  const userId = await currentUserId();
   const { data, error } = await supabase
     .from('restaurants')
-    .insert({ ...restaurant, user_id: user?.id })
+    .insert({ ...restaurant, user_id: userId })
     .select()
     .single();
   if (error) throw error;
@@ -123,10 +132,10 @@ export async function getDishes(restaurantId: string): Promise<Dish[]> {
 }
 
 export async function addDish(dish: Partial<Dish>): Promise<Dish> {
-  const { data: { user } } = await supabase.auth.getUser();
+  const userId = await currentUserId();
   const { data, error } = await supabase
     .from('dishes')
-    .insert({ ...dish, user_id: user?.id })
+    .insert({ ...dish, user_id: userId })
     .select()
     .single();
   if (error) throw error;
@@ -136,10 +145,10 @@ export async function addDish(dish: Partial<Dish>): Promise<Dish> {
 // One round trip for a whole import, instead of an auth check and an insert
 // per dish.
 export async function addDishes(dishes: Partial<Dish>[]): Promise<Dish[]> {
-  const { data: { user } } = await supabase.auth.getUser();
+  const userId = await currentUserId();
   const { data, error } = await supabase
     .from('dishes')
-    .insert(dishes.map((dish) => ({ ...dish, user_id: user?.id })))
+    .insert(dishes.map((dish) => ({ ...dish, user_id: userId })))
     .select();
   if (error) throw error;
   return data;
@@ -235,7 +244,7 @@ export async function getPlaceDetails(
 // `known`: dish names already saved (or on the saved menu) at this
 // restaurant, so a receipt line can come back matched to one of them.
 export async function analyzeDishImage(imageBase64: string, known: string[] = []): Promise<{
-  dishes: { name: string; dish_type: string; matches?: string }[];
+  dishes: { name: string; dish_type: string; matches?: string; notes?: string }[];
 }> {
   const { data, error } = await supabase.functions.invoke('analyze-dish', {
     body: { image: imageBase64, known },
@@ -245,15 +254,25 @@ export async function analyzeDishImage(imageBase64: string, known: string[] = []
 }
 
 // ─── AI Menu URL Analysis (via Edge Function proxy) ─────────────────────────
-export async function analyzeMenuUrl(url: string): Promise<{
-  dishes: { name: string; dish_type: string }[];
-  note?: string;
-}> {
-  const { data, error } = await supabase.functions.invoke('analyze-menu-url', {
-    body: { url },
-  });
-  if (error) throw error;
-  return data;
+// A scan of a link takes up to a minute or two. Opening a newly saved
+// restaurant starts one in the background, and tapping Import on the same link
+// meanwhile used to start a second, paying for and waiting on it from scratch.
+// A scan already running for a link is joined instead.
+type MenuScan = { dishes: { name: string; dish_type: string }[]; note?: string };
+const menuScansInFlight = new Map<string, Promise<MenuScan>>();
+
+export function analyzeMenuUrl(url: string): Promise<MenuScan> {
+  const running = menuScansInFlight.get(url);
+  if (running) return running;
+  const scan = (async () => {
+    const { data, error } = await supabase.functions.invoke('analyze-menu-url', {
+      body: { url },
+    });
+    if (error) throw error;
+    return data as MenuScan;
+  })().finally(() => menuScansInFlight.delete(url));
+  menuScansInFlight.set(url, scan);
+  return scan;
 }
 
 // ─── Cached Restaurant Menus ────────────────────────────────────────────────
@@ -281,11 +300,11 @@ export async function saveRestaurantMenu(
   items: MenuItem[],
   note = '',
 ): Promise<void> {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return;
+  const userId = await currentUserId();
+  if (!userId) return;
   await supabase.from('restaurant_menus').upsert({
     restaurant_id: restaurantId,
-    user_id: user.id,
+    user_id: userId,
     source_url: sourceUrl,
     items,
     note,

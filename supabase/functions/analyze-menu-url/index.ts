@@ -15,14 +15,26 @@ const SYSTEM_PROMPT = `You are a food menu expert. Extract ALL food and drink it
 1. The dish name (as it appears on the menu, or as accurately as possible)
 2. The dish type (one of: appetizer, salad, soup, side, entree, drink, dessert)
 
-Respond in JSON format only:
-{"dishes": [{"name": "Dish Name", "dish_type": "entree"}], "note": ""}
+Respond in JSON format only, each dish as a two-item [name, dish_type] pair (compact, because a menu can run to hundreds of items):
+{"note": "", "dishes": [["Dish Name", "entree"], ["Another Dish", "dessert"]]}
 
 The "note" field should be empty if extraction was successful, or contain a brief message if there were issues.
 
 Extract every item you can find. Include drinks, appetizers, desserts, sides, etc. Use the exact names from the menu when available.
 
 Only list specific items someone could actually order. A restaurant's homepage often describes its food in general terms ("Rich curries", "Authentic Punjabi dishes", "Flavorful basmati rice") — those are marketing copy, not menu items: leave them out. If the content has no real menu items, return an empty "dishes" list rather than guessing.`;
+
+// Dishes come back as [name, dish_type] pairs — about half the output tokens
+// of {"name", "dish_type"} objects, and output is most of the wait on a long
+// menu. Objects are still accepted in case a model answers the old way.
+function toDishes(raw: unknown): { name: string; dish_type: string }[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((d) => Array.isArray(d)
+      ? { name: String(d[0] ?? '').trim(), dish_type: String(d[1] ?? 'entree').trim() }
+      : { name: String(d?.name ?? '').trim(), dish_type: String(d?.dish_type ?? 'entree').trim() })
+    .filter((d) => d.name);
+}
 
 const MAX_FETCH_BYTES = 10 * 1024 * 1024; // 10 MB cap on fetched content
 
@@ -411,6 +423,10 @@ async function requireAuth(req: Request): Promise<Response | null> {
 // out of reach entirely; menu listings around the web usually have it in full.
 // A site with a full menu of its own (Open Sesame: 127) is left as it is.
 const WEB_SEARCH_BELOW = 60;
+// Below this the web lookup is waited out in full; at or above it, only for
+// WEB_TOP_UP_GRACE_MS once the site's own menu is read.
+const WEB_FULL_WAIT_BELOW = 15;
+const WEB_TOP_UP_GRACE_MS = 12000;
 
 // Where each parallel web lookup looks. Two measured best: a third (ordering
 // pages, smaller menu sites) found no more and pushed requests near the limit.
@@ -508,7 +524,7 @@ async function searchMenuOnWeb(
       trace.push(`web search: unparseable reply: ${content.slice(0, 300)}`);
       return [];
     }
-    const valid = Array.isArray(dishes) ? dishes.filter((d) => typeof d?.name === 'string') : [];
+    const valid = toDishes(dishes);
     trace.push(`web search: ${valid.length} dishes`);
     if (valid.length === 0) trace.push(`web search reply: ${content.slice(0, 400)}`);
     return valid;
@@ -708,11 +724,21 @@ The page content could not be fetched. Based on your knowledge of this restauran
     } catch {
       parsed = { dishes: [], note: 'Failed to parse AI response' };
     }
-    if (!Array.isArray(parsed.dishes)) parsed.dishes = [];
+    parsed.dishes = toDishes(parsed.dishes);
 
     // The site gave little or nothing: look the menu up on the web as well.
+    // With nothing (or next to nothing) from the site, the web is the only
+    // hope and is worth its full wait. When the site already gave a real
+    // menu, the web only tops it up, so it gets a short grace period rather
+    // than holding the import for up to two minutes.
     if (parsed.dishes.length < WEB_SEARCH_BELOW) {
-      const web = await webLookup;
+      const web = parsed.dishes.length < WEB_FULL_WAIT_BELOW
+        ? await webLookup
+        : await Promise.race([
+          webLookup,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), WEB_TOP_UP_GRACE_MS)),
+        ]);
+      if (!web && parsed.dishes.length >= WEB_FULL_WAIT_BELOW) trace.push('web search: still running after the grace period, skipped');
       if (web) {
         console.log(JSON.stringify({ web_search: web.restaurant.name, site_dishes: parsed.dishes.length, web_dishes: web.dishes.length }));
         if (web.dishes.length > 0) {
