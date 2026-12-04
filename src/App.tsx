@@ -139,16 +139,39 @@ function AppInner() {
   const { needsUnlock } = useAppLock();
 
   useEffect(() => {
-    supabase.auth.getSession().then(async ({ data: { session } }) => {
-      if (session) {
-        const { data: { session: refreshed } } = await supabase.auth.refreshSession();
-        setSession(refreshed ?? session);
-        loadThemeFromServer();
-        requestNotificationPermission();
-      }
+    // The native splash stays up until hidden here (launchAutoHide: false).
+    // If the session check hung or threw — no signal, a stalled token refresh —
+    // the app sat on the launch screen forever and looked like it had crashed.
+    // Now the splash always comes down: when the check settles, or after 4 s.
+    let splashDown = false;
+    const hideSplash = () => {
+      if (splashDown) return;
+      splashDown = true;
       setLoading(false);
       SplashScreen.hide({ fadeOutDuration: 200 }).catch(() => {});
-    });
+    };
+    const splashFallback = setTimeout(hideSplash, 4000);
+
+    (async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session) {
+          setSession(session);
+          // Best effort: an offline refresh must not hold up opening the app.
+          const refreshed = await supabase.auth.refreshSession()
+            .then(({ data }) => data.session)
+            .catch(() => null);
+          if (refreshed) setSession(refreshed);
+          loadThemeFromServer();
+          requestNotificationPermission();
+        }
+      } catch {
+        // Fall through to the sign-in screen rather than a frozen splash.
+      } finally {
+        clearTimeout(splashFallback);
+        hideSplash();
+      }
+    })();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (_event, session) => {
@@ -157,7 +180,10 @@ function AppInner() {
       }
     );
 
-    return () => subscription.unsubscribe();
+    return () => {
+      clearTimeout(splashFallback);
+      subscription.unsubscribe();
+    };
   }, []);
 
   if (loading) {
