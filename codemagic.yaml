@@ -58,9 +58,11 @@ workflows:
 
       - name: Inject MyViewController
         script: |
+          set -e
           cp patches/MyViewController.swift ios/App/App/MyViewController.swift
           python3 scripts/ci_register_myviewcontroller.py
           python3 scripts/ci_patch_storyboard.py
+          python3 scripts/ci_patch_scenedelegate.py
 
       - name: Generate app icons
         script: npx @capacitor/assets generate --ios
